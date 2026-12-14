@@ -19,7 +19,6 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Text.Json.Nodes;
-using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -78,18 +77,20 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         await _fileUtil.DeleteIfExists(targetFilePath, cancellationToken: cancellationToken);
         await _fileUtil.DeleteIfExists(fixedFilePath, cancellationToken: cancellationToken);
 
-        List<SpecCandidate> latestSpecCandidates = await GetLatestSpecCandidates(publicApiSpecsDirectory, cancellationToken).ConfigureAwait(false);
+        var documents = new Dictionary<string, JsonObject>(StringComparer.OrdinalIgnoreCase);
+        List<SpecCandidate> latestSpecCandidates = await GetLatestSpecCandidates(publicApiSpecsDirectory, documents, cancellationToken).ConfigureAwait(false);
 
         if (latestSpecCandidates.Count == 0)
             throw new InvalidOperationException("No valid HubSpot OpenAPI specs were found.");
 
-        await PreferOwnedSharedOperations(latestSpecCandidates, cancellationToken).ConfigureAwait(false);
+        await PreferOwnedSharedOperations(latestSpecCandidates, documents, cancellationToken).ConfigureAwait(false);
 
         var mergeInputs = new List<(string prefix, string filePath)>(latestSpecCandidates.Count);
 
         foreach (SpecCandidate candidate in latestSpecCandidates)
         {
-            string mergePrefix = await GetMergePrefix(candidate, cancellationToken).ConfigureAwait(false);
+            string mergePrefix = GetMergePrefix(candidate, documents[candidate.CategoryKey]);
+            documents.Remove(candidate.CategoryKey);
             await _openApiFixer.Fix(candidate.FilePath, candidate.FilePath, cancellationToken).NoSync();
             mergeInputs.Add((mergePrefix, candidate.FilePath));
         }
@@ -116,7 +117,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
             .NoSync();
     }
 
-    private async ValueTask<List<SpecCandidate>> GetLatestSpecCandidates(string publicApiSpecsDirectory, CancellationToken cancellationToken)
+    private async ValueTask<List<SpecCandidate>> GetLatestSpecCandidates(string publicApiSpecsDirectory, Dictionary<string, JsonObject> documents, CancellationToken cancellationToken)
     {
         List<string> allFiles = await _directoryUtil.GetFilesByExtension(publicApiSpecsDirectory, "", true, cancellationToken);
         var candidateByCategory = new Dictionary<string, SpecCandidate>(StringComparer.OrdinalIgnoreCase);
@@ -129,21 +130,19 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
             if (!TryParseSpecMetadata(file, publicApiSpecsDirectory, out string categoryKey, out SpecVersion version, out int rollout))
                 continue;
 
-            bool isOpenApiSpec = await IsOpenApiSpec(file, cancellationToken).ConfigureAwait(false);
-            if (!isOpenApiSpec)
-                continue;
-
-            var candidate = new SpecCandidate(categoryKey, file, version, rollout);
-
-            if (!candidateByCategory.TryGetValue(categoryKey, out SpecCandidate? existing))
+            if (candidateByCategory.TryGetValue(categoryKey, out SpecCandidate? existing))
             {
-                candidateByCategory[categoryKey] = candidate;
-                continue;
+                int comparison = version.CompareTo(existing.Version);
+                if (comparison < 0 || (comparison == 0 && rollout <= existing.Rollout))
+                    continue;
             }
 
-            int versionComparison = candidate.Version.CompareTo(existing.Version);
-            if (versionComparison > 0 || (versionComparison == 0 && candidate.Rollout > existing.Rollout))
-                candidateByCategory[categoryKey] = candidate;
+            JsonObject? document = await ReadSpec(file, cancellationToken).ConfigureAwait(false);
+            if (document is null)
+                continue;
+
+            documents[categoryKey] = document;
+            candidateByCategory[categoryKey] = new SpecCandidate(categoryKey, file, version, rollout);
         }
 
         List<SpecCandidate> selected = candidateByCategory.Values.OrderBy(c => c.CategoryKey)
@@ -154,19 +153,15 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         return selected;
     }
 
-    private async ValueTask PreferOwnedSharedOperations(List<SpecCandidate> candidates, CancellationToken cancellationToken)
+    private async ValueTask PreferOwnedSharedOperations(List<SpecCandidate> candidates, Dictionary<string, JsonObject> documents,
+        CancellationToken cancellationToken)
     {
-        var documents = new Dictionary<string, JsonObject>(StringComparer.OrdinalIgnoreCase);
-        foreach (SpecCandidate candidate in candidates)
-        {
-            string json = await _fileUtil.Read(candidate.FilePath, log: false, cancellationToken);
-            documents.Add(candidate.CategoryKey, JsonNode.Parse(json)!.AsObject());
-        }
-
+        var routes = new RouteIndex(documents);
         foreach (SpecCandidate candidate in candidates)
         {
             JsonObject document = documents[candidate.CategoryKey];
-            int removed = RemoveSharedOperations(candidate.CategoryKey, document, documents);
+            int removed = RemoveSharedOperations(candidate.CategoryKey, document, routes);
+            routes.Invalidate(candidate.CategoryKey);
             if (removed == 0)
                 continue;
 
@@ -175,15 +170,18 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         }
     }
 
-    internal static int RemoveSharedOperations(string category, JsonObject document, IReadOnlyDictionary<string, JsonObject> documents)
+    internal static int RemoveSharedOperations(string category, JsonObject document, IReadOnlyDictionary<string, JsonObject> documents) =>
+        RemoveSharedOperations(category, document, new RouteIndex(documents));
+
+    private static int RemoveSharedOperations(string category, JsonObject document, RouteIndex routes)
     {
         if (document["paths"] is not JsonObject paths)
             return 0;
 
-        string[] methods = ["get", "put", "post", "delete", "patch", "options", "head", "trace"];
         int removed = 0;
-        foreach ((string path, JsonNode? node) in paths.ToArray())
+        for (int i = paths.Count - 1; i >= 0; i--)
         {
+            (string path, JsonNode? node) = paths.GetAt(i);
             // HubSpot repeats generic endpoints in object-specific specs, sometimes with conflicting
             // schemas or authorization. Prefer the dedicated API's definition only when it supplies that operation.
             string? owner = path.StartsWith("/crm/objects/", StringComparison.Ordinal)
@@ -193,57 +191,50 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                 : path.StartsWith("/crm/extensions/calling/", StringComparison.Ordinal) ? "CRM/Calling Extensions"
                 : null;
 
-            bool HasRoute(string candidate)
-            {
-                string shape = Regex.Replace(path, @"\{[^{}]+\}", "{}");
-                return documents.TryGetValue(candidate, out JsonObject? owned) && owned["paths"] is JsonObject candidates &&
-                       candidates.Any(entry => Regex.Replace(entry.Key, @"\{[^{}]+\}", "{}").Equals(shape, StringComparison.Ordinal));
-            }
-            if (owner == "CRM/Objects" && !HasRoute(owner) && HasRoute("CRM/Custom Objects"))
+            if (owner == null || node is not JsonObject pathItem)
+                continue;
+
+            string template = RouteIndex.Template(path);
+            if (owner == "CRM/Objects" && !routes.Contains(owner, template) && routes.Contains("CRM/Custom Objects", template))
                 owner = "CRM/Custom Objects";
 
-            if (owner == null || owner.Equals(category, StringComparison.OrdinalIgnoreCase) || node is not JsonObject pathItem ||
-                !documents.TryGetValue(owner, out JsonObject? ownerDocument) || ownerDocument["paths"] is not JsonObject ownerPaths)
+            if (owner.Equals(category, StringComparison.OrdinalIgnoreCase) || !routes.TryGetMethods(owner, template, out int mask))
                 continue;
 
-            // Parameter names do not distinguish OpenAPI routes: {fromObjectType} and {objectType}
-            // identify the same template. Keep literal segments (including API versions) intact.
-            string template = Regex.Replace(path, @"\{[^{}]+\}", "{}");
-            JsonObject[] matchingOwnerPaths = ownerPaths
-                .Where(entry => Regex.Replace(entry.Key, @"\{[^{}]+\}", "{}").Equals(template, StringComparison.Ordinal))
-                .Select(entry => entry.Value).OfType<JsonObject>().ToArray();
-            if (matchingOwnerPaths.Length == 0)
-                continue;
-
-            foreach (string method in methods)
+            bool any = false;
+            for (int method = 0; method < RouteIndex.Methods.Length; method++)
             {
-                if (matchingOwnerPaths.Any(ownerPath => ownerPath[method] is JsonObject) && pathItem.Remove(method))
+                string name = RouteIndex.Methods[method];
+                if ((mask & (1 << method)) != 0 && pathItem.Remove(name))
                     removed++;
+                else if (pathItem[name] is JsonObject)
+                    any = true;
             }
 
-            if (!methods.Any(method => pathItem[method] is JsonObject))
-                paths.Remove(path);
+            if (!any)
+                paths.RemoveAt(i);
         }
 
         return removed;
     }
 
-    private async ValueTask<bool> IsOpenApiSpec(string filePath, CancellationToken cancellationToken)
+    private async ValueTask<JsonObject?> ReadSpec(string filePath, CancellationToken cancellationToken)
     {
         try
         {
-            string json = await _fileUtil.Read(filePath, log: false, cancellationToken);
-            JsonNode? node = JsonNode.Parse(json);
+            await using FileStream stream = _fileUtil.OpenRead(filePath, log: false);
+            int first = stream.ReadByte();
+            stream.Position = 0;
+            JsonNode? node = first is 0xff or 0xfe or 0
+                ? JsonNode.Parse(await _fileUtil.Read(filePath, log: false, cancellationToken))
+                : await JsonNode.ParseAsync(stream, cancellationToken: cancellationToken);
 
-            if (node is not JsonObject root)
-                return false;
-
-            return root["openapi"] is JsonValue && root["paths"] is JsonObject;
+            return node is JsonObject root && root["openapi"] is JsonValue && root["paths"] is JsonObject ? root : null;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogDebug(ex, "Skipping unreadable or invalid JSON file: {FilePath}", filePath);
-            return false;
+            return null;
         }
     }
 
@@ -274,13 +265,11 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         return !string.IsNullOrWhiteSpace(categoryKey);
     }
 
-    private async ValueTask<string> GetMergePrefix(SpecCandidate candidate, CancellationToken cancellationToken)
+    private string GetMergePrefix(SpecCandidate candidate, JsonObject spec)
     {
-        JsonObject? spec = await ReadJsonObject(candidate.FilePath, cancellationToken).ConfigureAwait(false);
-
-        if (spec?["paths"] is JsonObject paths)
+        if (spec["paths"] is JsonObject paths)
         {
-            foreach (string pathKey in paths.Select(kvp => kvp.Key))
+            foreach ((string pathKey, _) in paths)
             {
                 string? mergePrefix = TryGetTopLevelPathSegment(pathKey);
 
@@ -294,20 +283,6 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         _logger.LogWarning("Falling back to category-derived merge prefix '{MergePrefix}' for {FilePath}", fallbackPrefix, candidate.FilePath);
 
         return fallbackPrefix;
-    }
-
-    private async ValueTask<JsonObject?> ReadJsonObject(string filePath, CancellationToken cancellationToken)
-    {
-        try
-        {
-            string json = await _fileUtil.Read(filePath, log: false, cancellationToken);
-            return JsonNode.Parse(json) as JsonObject;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogWarning(ex, "Failed to parse JSON file {FilePath}", filePath);
-            return null;
-        }
     }
 
     private static string? TryGetTopLevelPathSegment(string path)
@@ -379,9 +354,8 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
             {
                 try
                 {
-                    List<string> dirFiles = await _directoryUtil.GetFilesByExtension(dir, "", false, cancellationToken);
-                    List<string> subDirs = await _directoryUtil.GetAllDirectories(dir, cancellationToken);
-                    if (dirFiles.Count == 0 && subDirs.Count == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
                     {
                         await _directoryUtil.Delete(dir, cancellationToken);
                         if (_logger.IsEnabled(LogLevel.Information))
