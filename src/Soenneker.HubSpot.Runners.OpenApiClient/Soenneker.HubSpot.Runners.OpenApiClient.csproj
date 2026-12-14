@@ -54,6 +54,6 @@
         <PackageReference Include="Soenneker.Managers.Runners" Version="11.0.2854" />
         <PackageReference Include="Soenneker.OpenApi.Fixer" Version="11.0.489" />
         <PackageReference Include="Soenneker.OpenApi.Merger" Version="11.0.340" />
-        <PackageReference Include="Soenneker.Utils.File.Download" Version="11.0.1934" />
+        <PackageReference Include="Soenneker.Utils.File.Download" Version="11.0.1936" />
     </ItemGroup>
 </Project>
