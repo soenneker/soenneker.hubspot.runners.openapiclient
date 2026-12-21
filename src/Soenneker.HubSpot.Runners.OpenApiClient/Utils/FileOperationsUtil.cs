@@ -18,6 +18,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
@@ -26,6 +27,11 @@ namespace Soenneker.HubSpot.Runners.OpenApiClient.Utils;
 
 public sealed class FileOperationsUtil : IFileOperationsUtil
 {
+    private static readonly Action<ILogger, string, Exception?> _fileDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted file: {FilePath}");
+    private static readonly Action<ILogger, string, Exception?> _directoryDeleted =
+        LoggerMessage.Define<string>(LogLevel.Information, default, "Deleted empty directory: {DirectoryPath}");
+
     private readonly ILogger<FileOperationsUtil> _logger;
     private readonly IGitUtil _gitUtil;
     private readonly IDotnetUtil _dotnetUtil;
@@ -111,7 +117,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         await DeleteAllExceptCsproj(srcDirectory, cancellationToken);
 
         await _kiotaUtil.Generate(fixedFilePath, "HubSpotOpenApiClient", Constants.Library, gitDirectory, cancellationToken).NoSync();
-        await _openApiFixer.SanitizeGeneratedEnumMembers(Path.Combine(gitDirectory, "src", Constants.Library), cancellationToken).NoSync();
+        await _openApiFixer.SanitizeGeneratedEnumMembers(srcDirectory, cancellationToken).NoSync();
 
         await BuildAndPush(gitDirectory, cancellationToken)
             .NoSync();
@@ -165,7 +171,9 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
             if (removed == 0)
                 continue;
 
-            await _fileUtil.Write(candidate.FilePath, document.ToJsonString(), log: false, cancellationToken);
+            await _fileUtil.WriteAtomically(candidate.FilePath,
+                (stream, token) => new ValueTask(JsonSerializer.SerializeAsync(stream, document, SpecificationJsonContext.Default.JsonObject, token)),
+                log: false, cancellationToken: cancellationToken);
             _logger.LogInformation("Using owning category specs for {Count} shared operations repeated in {Category}", removed, candidate.CategoryKey);
         }
     }
@@ -290,25 +298,34 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
         if (string.IsNullOrWhiteSpace(path))
             return null;
 
-        string[] segments = path.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        ReadOnlySpan<char> segment = path.AsSpan().TrimStart('/');
+        int end = segment.IndexOf('/');
+        if (end >= 0)
+            segment = segment[..end];
 
-        return segments.Length == 0 ? null : segments[0];
+        return segment.IsEmpty ? null : segment.ToString();
     }
 
     private static string NormalizePathPrefix(string input)
     {
-        if (string.IsNullOrWhiteSpace(input))
+        ReadOnlySpan<char> segment = input.AsSpan().TrimStart("/\\");
+        int end = segment.IndexOfAny('/', '\\');
+        if (end >= 0)
+            segment = segment[..end];
+
+        while (!segment.IsEmpty && !char.IsLetterOrDigit(segment[0]))
+            segment = segment[1..];
+        while (!segment.IsEmpty && !char.IsLetterOrDigit(segment[^1]))
+            segment = segment[..^1];
+
+        if (segment.IsEmpty)
             return "spec";
 
-        string firstSegment = input.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries)
-                                   .FirstOrDefault() ?? input;
-
-        char[] chars = firstSegment.Select(ch => char.IsLetterOrDigit(ch) ? char.ToLowerInvariant(ch) : '-')
-                                   .ToArray();
-
-        string result = new string(chars).Trim('-');
-
-        return result.Length == 0 ? "spec" : result;
+        return string.Create(segment.Length, segment, static (output, source) =>
+        {
+            for (int i = 0; i < source.Length; i++)
+                output[i] = char.IsLetterOrDigit(source[i]) ? char.ToLowerInvariant(source[i]) : '-';
+        });
     }
 
     /// <summary>
@@ -336,8 +353,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     try
                     {
                         await _fileUtil.Delete(file, ignoreMissing: true, log: false, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted file: {FilePath}", file);
+                        _fileDeleted(_logger, file, null);
                     }
                     catch (Exception ex)
                     {
@@ -358,8 +374,7 @@ public sealed class FileOperationsUtil : IFileOperationsUtil
                     if (!System.IO.Directory.EnumerateFileSystemEntries(dir).Any())
                     {
                         await _directoryUtil.Delete(dir, cancellationToken);
-                        if (_logger.IsEnabled(LogLevel.Information))
-                            _logger.LogInformation("Deleted empty directory: {DirectoryPath}", dir);
+                        _directoryDeleted(_logger, dir, null);
                     }
                 }
                 catch (Exception ex)
